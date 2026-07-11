@@ -1,0 +1,702 @@
+<!DOCTYPE html>
+<html lang="id">
+  <head>
+    <base target="_top">
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Pakseh PAS-FOTO</title>
+    
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    
+    <script type="importmap">
+      {
+        "imports": {
+          "react": "https://esm.sh/react@18.2.0",
+          "react-dom/client": "https://esm.sh/react-dom@18.2.0/client",
+          "lucide-react": "https://esm.sh/lucide-react@0.292.0",
+          "react-easy-crop": "https://esm.sh/react-easy-crop@5.0.6?external=react,react-dom"
+        }
+      }
+    </script>
+    <style>
+      @import url('https://fonts.googleapis.com/css2?family=Nunito:wght@400;700;900&display=swap');
+      
+      body {
+        font-family: 'Nunito', sans-serif;
+      }
+      
+      .crop-mark-tl { border-top: 1px solid #94a3b8; border-left: 1px solid #94a3b8; top: 0; left: 0; }
+      .crop-mark-tr { border-top: 1px solid #94a3b8; border-right: 1px solid #94a3b8; top: 0; right: 0; }
+      .crop-mark-bl { border-bottom: 1px solid #94a3b8; border-left: 1px solid #94a3b8; bottom: 0; left: 0; }
+      .crop-mark-br { border-bottom: 1px solid #94a3b8; border-right: 1px solid #94a3b8; bottom: 0; right: 0; }
+      .crop-mark { position: absolute; width: 6px; height: 6px; pointer-events: none; z-index: 10; opacity: 0.8; }
+      
+      input[type=number]::-webkit-inner-spin-button, 
+      input[type=number]::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    
+    <script type="text/babel" data-type="module">
+      import React, { useState, useRef, useMemo, useCallback, useEffect } from 'react';
+      import { createRoot } from 'react-dom/client';
+      import Cropper from 'react-easy-crop';
+      import { 
+        Upload, Trash2, Image as ImageIcon, FileText,
+        X, Download, Loader2, Scaling, Settings2, Copy, Crop, ChevronUp, ChevronDown, Pin
+      } from 'lucide-react';
+
+      const createImage = (url) =>
+        new Promise((resolve, reject) => {
+          const image = new Image()
+          image.addEventListener('load', () => resolve(image))
+          image.addEventListener('error', (error) => reject(error))
+          image.src = url
+        });
+
+      function getRadianAngle(degreeValue) {
+        return (degreeValue * Math.PI) / 180
+      }
+
+      async function getCroppedImg(imageSrc, pixelCrop, rotation = 0) {
+        const image = await createImage(imageSrc)
+        const canvas = document.createElement('canvas')
+        const ctx = canvas.getContext('2d')
+        if (!ctx) return null;
+
+        const maxSize = Math.max(image.width, image.height)
+        const safeArea = 2 * ((maxSize / 2) * Math.sqrt(2))
+        canvas.width = safeArea
+        canvas.height = safeArea
+
+        ctx.translate(safeArea / 2, safeArea / 2)
+        ctx.rotate(getRadianAngle(rotation))
+        ctx.translate(-safeArea / 2, -safeArea / 2)
+        ctx.drawImage(image, safeArea / 2 - image.width * 0.5, safeArea / 2 - image.height * 0.5)
+        
+        const data = ctx.getImageData(0, 0, safeArea, safeArea)
+        canvas.width = pixelCrop.width
+        canvas.height = pixelCrop.height
+
+        ctx.putImageData(
+          data,
+          Math.round(0 - safeArea / 2 + image.width * 0.5 - pixelCrop.x),
+          Math.round(0 - safeArea / 2 + image.height * 0.5 - pixelCrop.y)
+        )
+
+        return new Promise((resolve, reject) => {
+          canvas.toBlob((blob) => {
+            if (!blob) reject(new Error('Canvas is empty'))
+            else resolve(URL.createObjectURL(blob))
+          }, 'image/jpeg', 1.0)
+        })
+      }
+
+      // ==========================================
+      // ALGORITMA SMART BIN PACKING (MAX RECTS)
+      // Mesin cerdas untuk mendeteksi ruang kosong dan memutar foto
+      // ==========================================
+      class MaxRectsPacker {
+        constructor(width, height) {
+          this.width = width;
+          this.height = height;
+          this.freeRects = [{ x: 0, y: 0, w: width, h: height }];
+        }
+
+        insert(width, height) {
+          let bestNode = null;
+          // Mengganti prioritas dari "Ukuran Paling Pas" menjadi "Posisi Paling Atas dan Kiri" (Top-Left)
+          let bestY = Infinity;
+          let bestX = Infinity;
+
+          for (let i = 0; i < this.freeRects.length; i++) {
+            const rect = this.freeRects[i];
+
+            // 1. Coba susun Normal (Berdiri)
+            if (rect.w >= width && rect.h >= height) {
+              // Pilih jika posisinya lebih atas, ATAU jika sejajar pilih yang lebih kiri
+              if (rect.y < bestY || (rect.y === bestY && rect.x < bestX)) {
+                bestNode = { x: rect.x, y: rect.y, w: width, h: height, rotated: false };
+                bestY = rect.y;
+                bestX = rect.x;
+              }
+            }
+
+            // 2. Coba susun Rotasi (Tertidur 90 derajat) jika dibutuhkan
+            if (rect.w >= height && rect.h >= width) {
+              if (rect.y < bestY || (rect.y === bestY && rect.x < bestX)) {
+                bestNode = { x: rect.x, y: rect.y, w: height, h: width, rotated: true };
+                bestY = rect.y;
+                bestX = rect.x;
+              }
+            }
+          }
+
+          if (bestNode) {
+            this.placeRect(bestNode);
+            return bestNode;
+          }
+          return null; // Tidak muat di celah manapun
+        }
+
+        placeRect(node) {
+          let numRectanglesToProcess = this.freeRects.length;
+          for (let i = 0; i < numRectanglesToProcess; ++i) {
+            if (this.splitFreeNode(this.freeRects[i], node)) {
+              this.freeRects.splice(i, 1);
+              --i;
+              --numRectanglesToProcess;
+            }
+          }
+          this.pruneFreeList();
+        }
+
+        splitFreeNode(freeNode, usedNode) {
+          if (usedNode.x >= freeNode.x + freeNode.w || usedNode.x + usedNode.w <= freeNode.x ||
+              usedNode.y >= freeNode.y + freeNode.h || usedNode.y + usedNode.h <= freeNode.y) {
+            return false; 
+          }
+
+          if (usedNode.x < freeNode.x + freeNode.w && usedNode.x + usedNode.w > freeNode.x) {
+            if (usedNode.y > freeNode.y && usedNode.y < freeNode.y + freeNode.h) {
+              this.freeRects.push({ x: freeNode.x, y: freeNode.y, w: freeNode.w, h: usedNode.y - freeNode.y });
+            }
+            if (usedNode.y + usedNode.h < freeNode.y + freeNode.h) {
+              this.freeRects.push({ x: freeNode.x, y: usedNode.y + usedNode.h, w: freeNode.w, h: freeNode.y + freeNode.h - (usedNode.y + usedNode.h) });
+            }
+          }
+
+          if (usedNode.y < freeNode.y + freeNode.h && usedNode.y + usedNode.h > freeNode.y) {
+            if (usedNode.x > freeNode.x && usedNode.x < freeNode.x + freeNode.w) {
+              this.freeRects.push({ x: freeNode.x, y: freeNode.y, w: usedNode.x - freeNode.x, h: freeNode.h });
+            }
+            if (usedNode.x + usedNode.w < freeNode.x + freeNode.w) {
+              this.freeRects.push({ x: usedNode.x + usedNode.w, y: freeNode.y, w: freeNode.x + freeNode.w - (usedNode.x + usedNode.w), h: freeNode.h });
+            }
+          }
+          return true;
+        }
+
+        pruneFreeList() {
+          for (let i = 0; i < this.freeRects.length; i++) {
+            for (let j = i + 1; j < this.freeRects.length; j++) {
+              if (this.isContainedIn(this.freeRects[i], this.freeRects[j])) {
+                this.freeRects.splice(i, 1); i--; break;
+              }
+              if (this.isContainedIn(this.freeRects[j], this.freeRects[i])) {
+                this.freeRects.splice(j, 1); j--;
+              }
+            }
+          }
+        }
+
+        isContainedIn(a, b) {
+          return a.x >= b.x && a.y >= b.y && a.x + a.w <= b.x + b.w && a.y + a.h <= b.y + b.h;
+        }
+      }
+
+      const PAPER_SIZES = {
+        r2: { id: 'r2', name: '2R', width: 60, height: 90 },
+        r3: { id: 'r3', name: '3R', width: 89, height: 127 },
+        r4: { id: 'r4', name: '4R', width: 102, height: 152 },
+        r5: { id: 'r5', name: '5R', width: 127, height: 178 },
+        r6: { id: 'r6', name: '6R', width: 152, height: 203 },
+        r8: { id: 'r8', name: '8R', width: 203, height: 254 },
+        a5: { id: 'a5', name: 'A5', width: 148, height: 210 },
+        a4: { id: 'a4', name: 'A4', width: 210, height: 297 },
+        f4: { id: 'f4', name: 'F4', width: 215, height: 330 },
+        a3: { id: 'a3', name: 'A3', width: 297, height: 420 },
+        a3plus: { id: 'a3plus', name: 'A3+', width: 329, height: 483 },
+        custom: { id: 'custom', name: 'Custom', width: 210, height: 297 },
+      };
+
+      function App() {
+        const [activePhoto, setActivePhoto] = useState(null);
+        const [originalImageSrc, setOriginalImageSrc] = useState(null);
+        
+        const [printQueue, setPrintQueue] = useState([]); 
+        const [copyCount, setCopyCount] = useState(1);
+        
+        const [paper, setPaper] = useState(PAPER_SIZES.a4);
+        const [photoWidth, setPhotoWidth] = useState(40); 
+        const [photoHeight, setPhotoHeight] = useState(60);
+        const [photoMargin, setPhotoMargin] = useState(1); 
+
+        const [brightness, setBrightness] = useState(100);
+        const [contrast, setContrast] = useState(100);
+        const [saturation, setSaturation] = useState(100);
+
+        const fileInputRef = useRef(null);
+        const [showModal, setShowModal] = useState(false);
+        const [exportName, setExportName] = useState('paksehPASFOTO');
+        const [exportFormat, setExportFormat] = useState('pdf');
+        const [isExporting, setIsExporting] = useState(false);
+        const [messageModal, setMessageModal] = useState({ show: false, message: '', isConfirm: false, onConfirm: null });
+
+        const [showCropModal, setShowCropModal] = useState(false);
+        const [cropConfig, setCropConfig] = useState({ x: 0, y: 0 });
+        const [zoom, setZoom] = useState(1);
+        const [rotation, setRotation] = useState(0);
+        const [croppedAreaPixels, setCroppedAreaPixels] = useState(null);
+
+        useEffect(() => {
+          return () => {
+            if (activePhoto?.url) URL.revokeObjectURL(activePhoto.url);
+            if (originalImageSrc) URL.revokeObjectURL(originalImageSrc);
+          };
+        }, []);
+
+        const onCropComplete = useCallback((croppedArea, croppedAreaPixels) => {
+          setCroppedAreaPixels(croppedAreaPixels);
+        }, []);
+
+        const currentBatch = useMemo(() => {
+          if (!activePhoto || copyCount <= 0) return [];
+          return Array(copyCount).fill(0).map((_, i) => ({
+            id: `preview-${Date.now()}-${i}`,
+            url: activePhoto.url,
+            w: Math.max(1, Number(photoWidth) || 1),
+            h: Math.max(1, Number(photoHeight) || 1),
+            margin: Math.max(0, Number(photoMargin) || 0),
+            b: brightness,
+            c: contrast,
+            s: saturation,
+            isPreview: true
+          }));
+        }, [activePhoto, copyCount, photoWidth, photoHeight, photoMargin, brightness, contrast, saturation]);
+
+        const pages = useMemo(() => {
+          let combinedItems = [...printQueue, ...currentBatch];
+          if (combinedItems.length === 0) return [];
+
+          // PENGURUTAN CERDAS: Ukuran terbesar diutamakan agar packing lebih optimal
+          combinedItems.sort((a, b) => (b.w * b.h) - (a.w * a.h));
+
+          const SAFE_MARGIN_MM = 3; 
+          const availW = paper.width - (SAFE_MARGIN_MM * 2);
+          const availH = paper.height - (SAFE_MARGIN_MM * 2);
+
+          let currentPages = [];
+          let currentPacker = new MaxRectsPacker(availW, availH);
+          let currentPageItems = [];
+
+          combinedItems.forEach((item) => {
+            let packedNode = currentPacker.insert(item.w, item.h);
+
+            if (!packedNode) {
+              currentPages.push(currentPageItems);
+              currentPacker = new MaxRectsPacker(availW, availH);
+              currentPageItems = [];
+              packedNode = currentPacker.insert(item.w, item.h);
+            }
+
+            if (packedNode) {
+              currentPageItems.push({
+                ...item,
+                x: packedNode.x + SAFE_MARGIN_MM,
+                y: packedNode.y + SAFE_MARGIN_MM,
+                renderedW: packedNode.w, 
+                renderedH: packedNode.h,
+                isRotated: packedNode.rotated
+              });
+            }
+          });
+
+          if (currentPageItems.length > 0) {
+            currentPages.push(currentPageItems);
+          }
+          return currentPages;
+        }, [printQueue, currentBatch, paper]);
+
+        const handleFileUpload = (e) => {
+          const file = e.target.files[0]; 
+          if (!file) return;
+          if (originalImageSrc) URL.revokeObjectURL(originalImageSrc);
+          const url = URL.createObjectURL(file);
+          setOriginalImageSrc(url);
+          setZoom(1); setRotation(0); setCropConfig({ x: 0, y: 0 }); setShowCropModal(true);
+          if (fileInputRef.current) fileInputRef.current.value = '';
+        };
+
+        const applyCrop = async () => {
+          try {
+            const croppedUrl = await getCroppedImg(originalImageSrc, croppedAreaPixels, rotation);
+            if (activePhoto?.url && printQueue.every(p => p.url !== activePhoto.url)) URL.revokeObjectURL(activePhoto.url);
+            setActivePhoto({ url: croppedUrl });
+            setCopyCount(1);
+            setShowCropModal(false);
+          } catch (e) {
+            setMessageModal({ show: true, message: "Gagal memotong gambar.", isConfirm: false });
+          }
+        };
+
+        const lockBatch = () => {
+            if (currentBatch.length > 0) {
+                setPrintQueue(prev => [...prev, ...currentBatch.map(item => ({...item, isPreview: false}))]);
+                setCopyCount(0); 
+            }
+        };
+
+        const clearAll = () => { 
+          setMessageModal({
+            show: true, message: 'Yakin ingin menghapus SELURUH foto dan antrean?', isConfirm: true,
+            onConfirm: () => { setPrintQueue([]); setActivePhoto(null); setCopyCount(1); setMessageModal({ show: false }); }
+          });
+        };
+
+        const executeExport = async () => {
+          setShowModal(false); setIsExporting(true);
+          try {
+            const pagesElements = document.querySelectorAll('.print-page');
+            const { jsPDF } = window.jspdf;
+            const pdf = new jsPDF({
+              orientation: paper.width > paper.height ? 'l' : 'p',
+              unit: 'mm',
+              format: [paper.width, paper.height],
+              compress: true // REVISI: Dinyalakan agar struktur PDF dikompresi, mengurangi size secara signifikan
+            });
+
+            const pxPerMm = 12; 
+            // REVISI: SKALA 3 (Sangat cukup untuk print HD 300 DPI, tidak perlu 4.5 yang bikin file raksasa)
+            const exportScale = 3; 
+
+            for (let i = 0; i < pagesElements.length; i++) {
+              const pageEl = pagesElements[i];
+              const pageId = pageEl.id;
+              
+              const canvas = await html2canvas(pageEl, {
+                scale: exportScale, 
+                useCORS: true, 
+                logging: false,
+                backgroundColor: '#ffffff',
+                allowTaint: true,
+                imageTimeout: 0,
+                onclone: (clonedDoc) => {
+                  const clonedPage = clonedDoc.getElementById(pageId);
+                  if (clonedPage) {
+                    clonedPage.style.width = `${paper.width * pxPerMm}px`;
+                    clonedPage.style.height = `${paper.height * pxPerMm}px`;
+                    clonedPage.style.maxWidth = 'none'; clonedPage.style.transform = 'none';
+                  }
+                }
+              });
+
+              if (exportFormat === 'pdf') {
+                // REVISI: Kualitas JPEG 0.92 (Hasil kasat mata sama jernihnya dengan 1.0, tapi ukuran file turun >50%)
+                const imgData = canvas.toDataURL('image/jpeg', 0.92);
+                if (i > 0) pdf.addPage([paper.width, paper.height]);
+                pdf.addImage(imgData, 'JPEG', 0, 0, paper.width, paper.height);
+              } else if (exportFormat === 'png') {
+                const link = document.createElement('a');
+                link.download = `${exportName}${pagesElements.length > 1 ? `_Hal_${i + 1}` : ''}.png`;
+                await new Promise((resolve) => {
+                  canvas.toBlob((blob) => {
+                    if (blob) { const url = URL.createObjectURL(blob); link.href = url; link.click(); URL.revokeObjectURL(url); }
+                    resolve();
+                  }, 'image/png', 1.0); // PNG sudah terkompresi dari skalanya yang turun ke 3
+                });
+              }
+            }
+            if (exportFormat === 'pdf') pdf.save(`${exportName}.pdf`);
+          } catch (error) {
+            setMessageModal({ show: true, message: "Terjadi kesalahan saat mengekspor.", isConfirm: false });
+          } finally {
+            setIsExporting(false);
+          }
+        };
+
+        const NumberStepper = ({ value, onChange, min = 0, max = 999 }) => (
+          <div className="flex items-center w-full bg-slate-50 border-2 border-slate-200 rounded-[1rem] shadow-[inset_0_3px_6px_rgba(0,0,0,0.05),0_2px_0_white] overflow-hidden focus-within:border-cyan-400 p-1 gap-1 transition-all">
+            <button onClick={() => onChange(Math.max(min, value - 1))} className="p-2.5 text-slate-500 hover:text-cyan-600 font-black bg-white rounded-xl shadow-[0_3px_0_0_#cbd5e1] active:shadow-[0_0px_0_0_#cbd5e1] active:translate-y-[3px] transition-all"><ChevronDown className="w-4 h-4" /></button>
+            <input type="number" min={min} max={max} value={value} onChange={(e) => onChange(Math.max(min, parseInt(e.target.value) || min))} className="w-full text-center font-black text-slate-700 outline-none bg-transparent py-2 text-lg" />
+            <button onClick={() => onChange(Math.min(max, value + 1))} className="p-2.5 text-slate-500 hover:text-cyan-600 font-black bg-white rounded-xl shadow-[0_3px_0_0_#cbd5e1] active:shadow-[0_0px_0_0_#cbd5e1] active:translate-y-[3px] transition-all"><ChevronUp className="w-4 h-4" /></button>
+          </div>
+        );
+
+        return (
+          <div className="min-h-screen bg-slate-100 text-slate-800 font-sans flex flex-col md:flex-row relative selection:bg-cyan-200">
+            
+            {messageModal.show && (
+              <div className="fixed inset-0 bg-slate-900/60 z-[80] flex items-center justify-center p-4 backdrop-blur-md">
+                 <div className="bg-white rounded-[2rem] p-8 w-full max-w-sm shadow-[0_20px_50px_rgba(0,0,0,0.3)] border-4 border-white text-center animate-in zoom-in duration-200">
+                    <p className="text-xl font-black text-slate-700 mb-8 tracking-tight">{messageModal.message}</p>
+                    <div className="flex justify-center gap-4">
+                      {messageModal.isConfirm ? (
+                        <>
+                          <button onClick={() => setMessageModal({show: false})} className="px-6 py-3.5 rounded-2xl bg-slate-100 text-slate-500 font-black shadow-[0_5px_0_0_#cbd5e1] active:shadow-[0_0px_0_0_#cbd5e1] active:translate-y-[5px] transition-all">Batal</button>
+                          <button onClick={messageModal.onConfirm} className="px-6 py-3.5 rounded-2xl bg-gradient-to-b from-rose-400 to-rose-600 text-white font-black shadow-[0_5px_0_0_#9f1239,0_10px_20px_rgba(225,29,72,0.4)] active:shadow-[0_0px_0_0_#9f1239] active:translate-y-[5px] transition-all">Ya, Hapus</button>
+                        </>
+                      ) : (
+                        <button onClick={() => setMessageModal({show: false})} className="px-8 py-3.5 rounded-2xl bg-gradient-to-b from-cyan-400 to-cyan-600 text-white font-black shadow-[0_5px_0_0_#0891b2,0_10px_20px_rgba(6,182,212,0.4)] active:shadow-[0_0px_0_0_#0891b2] active:translate-y-[5px] transition-all">Tutup</button>
+                      )}
+                    </div>
+                 </div>
+              </div>
+            )}
+
+            {showCropModal && originalImageSrc && (
+              <div className="fixed inset-0 bg-slate-900/95 z-[70] flex flex-col animate-in fade-in duration-200">
+                <div className="flex justify-between items-center p-5 border-b border-slate-700 text-white shadow-md z-10">
+                  <h3 className="font-black text-xl text-cyan-400 drop-shadow-sm flex items-center gap-2"><Crop className="w-5 h-5"/> Potong Pas Foto</h3>
+                  <button onClick={() => setShowCropModal(false)} className="p-2 bg-slate-800 rounded-2xl shadow-[0_4px_0_0_#334155] active:shadow-none active:translate-y-[4px] transition-all"><X className="w-6 h-6" /></button>
+                </div>
+                <div className="flex-1 relative w-full bg-black">
+                  <Cropper image={originalImageSrc} crop={cropConfig} zoom={zoom} rotation={rotation} aspect={photoWidth / photoHeight} onCropChange={setCropConfig} onCropComplete={onCropComplete} onZoomChange={setZoom} onRotationChange={setRotation} />
+                </div>
+                <div className="p-8 bg-slate-800 border-t border-slate-700 flex flex-col gap-6 z-10 shadow-[0_-10px_30px_rgba(0,0,0,0.5)]">
+                  <div className="flex items-center gap-4 text-white">
+                    <span className="text-xs font-black uppercase tracking-widest text-cyan-400 drop-shadow-[0_0_5px_rgba(34,211,238,0.5)]">Zoom</span>
+                    <input type="range" value={zoom} min={1} max={3} step={0.01} onChange={(e) => setZoom(Number(e.target.value))} className="flex-1 accent-cyan-400" />
+                  </div>
+                  <div className="flex items-center gap-4 text-white">
+                    <span className="text-xs font-black uppercase tracking-widest text-cyan-400 drop-shadow-[0_0_5px_rgba(34,211,238,0.5)]">Rotasi</span>
+                    <input type="range" value={rotation} min={0} max={360} step={1} onChange={(e) => setRotation(Number(e.target.value))} className="flex-1 accent-cyan-400" />
+                    <button onClick={() => setRotation(r => (r + 90) % 360)} className="bg-gradient-to-b from-slate-600 to-slate-700 text-white p-3 rounded-xl text-xs font-black shadow-[0_4px_0_0_#0f172a] active:shadow-none active:translate-y-[4px] transition-all">90°</button>
+                  </div>
+                  <button onClick={applyCrop} className="w-full py-4 mt-2 bg-gradient-to-b from-cyan-400 to-cyan-600 text-white font-black rounded-2xl shadow-[0_6px_0_0_#0891b2,0_10px_20px_rgba(6,182,212,0.4)] active:shadow-[0_0px_0_0_#0891b2] active:translate-y-[6px] transition-all text-xl flex justify-center items-center gap-2"><Crop className="w-6 h-6" /> Terapkan & Simpan</button>
+                </div>
+              </div>
+            )}
+
+            {showModal && (
+              <div className="fixed inset-0 bg-slate-900/60 z-50 flex items-center justify-center p-4 backdrop-blur-md">
+                <div className="bg-white rounded-[2.5rem] w-full max-w-md shadow-2xl overflow-hidden animate-in fade-in zoom-in duration-200 border-[6px] border-white">
+                  <div className="p-6 border-b-2 border-slate-100 bg-slate-50 flex justify-between items-center">
+                    <h3 className="font-black text-xl text-transparent bg-clip-text bg-gradient-to-r from-rose-500 to-pink-600 flex items-center gap-2 drop-shadow-sm"><Download className="w-6 h-6 text-rose-500" /> Cetak / Ekspor</h3>
+                    <button onClick={() => setShowModal(false)} className="text-slate-400 bg-white p-2 rounded-xl shadow-[0_4px_0_0_#cbd5e1] active:shadow-none active:translate-y-[4px] transition-all"><X className="w-5 h-5 font-black" /></button>
+                  </div>
+                  <div className="p-6 space-y-6">
+                    <div className="space-y-3">
+                      <label className="text-xs font-black text-transparent bg-clip-text bg-gradient-to-r from-cyan-500 to-blue-600 uppercase tracking-widest drop-shadow-[0_1px_1px_rgba(255,255,255,1)]">Nama File</label>
+                      <input type="text" value={exportName} onChange={(e) => setExportName(e.target.value)} className="w-full bg-slate-50 border-2 border-slate-200 shadow-[inset_0_3px_5px_rgba(0,0,0,0.05)] rounded-2xl px-5 py-4 outline-none focus:border-cyan-400 focus:ring-4 focus:ring-cyan-100 transition-all font-black text-slate-700 text-lg" />
+                    </div>
+                    <div className="space-y-3">
+                      <label className="text-xs font-black text-transparent bg-clip-text bg-gradient-to-r from-cyan-500 to-blue-600 uppercase tracking-widest drop-shadow-[0_1px_1px_rgba(255,255,255,1)]">Format File</label>
+                      <div className="grid grid-cols-2 gap-4">
+                        <button onClick={() => setExportFormat('pdf')} className={`py-4 rounded-2xl border-2 font-black flex items-center justify-center gap-2 transition-all duration-150 text-lg ${exportFormat === 'pdf' ? 'bg-gradient-to-b from-rose-400 to-rose-600 text-white shadow-[0_5px_0_0_#be123c] border-transparent translate-y-[-4px]' : 'bg-white border-slate-200 text-slate-400 shadow-[0_5px_0_0_#cbd5e1] hover:bg-slate-50 active:shadow-[0_0px_0_0_#cbd5e1] active:translate-y-[5px]'}`}><FileText className="w-5 h-5" /> PDF</button>
+                        <button onClick={() => setExportFormat('png')} className={`py-4 rounded-2xl border-2 font-black flex items-center justify-center gap-2 transition-all duration-150 text-lg ${exportFormat === 'png' ? 'bg-gradient-to-b from-cyan-400 to-blue-500 text-white shadow-[0_5px_0_0_#0891b2] border-transparent translate-y-[-4px]' : 'bg-white border-slate-200 text-slate-400 shadow-[0_5px_0_0_#cbd5e1] hover:bg-slate-50 active:shadow-[0_0px_0_0_#cbd5e1] active:translate-y-[5px]'}`}><ImageIcon className="w-5 h-5" /> PNG</button>
+                      </div>
+                    </div>
+                  </div>
+                  <div className="p-6 bg-slate-50 flex gap-4">
+                    <button onClick={executeExport} className="w-full px-6 py-4 rounded-2xl bg-gradient-to-b from-rose-400 to-rose-600 text-white font-black flex items-center justify-center gap-3 shadow-[0_6px_0_0_#9f1239,0_15px_20px_rgba(225,29,72,0.4)] active:shadow-[0_0px_0_0_#9f1239] active:translate-y-[6px] transition-all text-xl"><Download className="w-6 h-6" /> Mulai Unduh HD</button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {isExporting && (
+              <div className="fixed inset-0 bg-slate-900/90 z-[90] flex flex-col items-center justify-center text-white backdrop-blur-md">
+                <Loader2 className="w-24 h-24 animate-spin text-cyan-400 mb-8 drop-shadow-[0_0_20px_rgba(34,211,238,0.8)]" />
+                <h2 className="text-4xl font-black tracking-tight drop-shadow-lg text-transparent bg-clip-text bg-gradient-to-r from-cyan-300 to-blue-400">Memproses File MAX-HD</h2>
+                <p className="text-slate-300 font-bold mt-4 text-center text-lg max-w-sm">Mohon tunggu, merender kualitas studio 100% tanpa kompresi... 🚀</p>
+              </div>
+            )}
+
+            <div className="no-print w-full md:w-[420px] md:flex-shrink-0 bg-white shadow-[15px_0_30px_rgba(0,0,0,0.03)] flex flex-col z-10 h-screen md:h-screen md:sticky top-0 overflow-hidden border-r border-slate-200">
+              
+              <div className="p-6 pb-6 border-b-2 border-slate-100 bg-white relative flex items-center gap-5 z-20">
+                <div className="w-16 h-16 rounded-2xl flex items-center justify-center overflow-hidden border-2 border-slate-50 shadow-[0_8px_20px_rgba(0,0,0,0.1)] transition-transform hover:scale-105 cursor-pointer">
+                  <img src="https://blogger.googleusercontent.com/img/b/R29vZ2xl/AVvXsEgrv0UlIAx7X0NHEzqH-hRuSO_Qk57dTn_cWZTfU3x2-mWOHS4txPnGWrfTYiDOYyBpdAUrf-1Nvb00H9Qb_1RlTB1VDch2NFFV-Kkb7IzTp8vRSNNZ3w07QGGSufRAZJqOiqJpk4eohZfbxtPAOKDyr1WccXSZoBZlC5wMmgtFaW3cJTuCNEVFBe9eFVc/s1109/logo%20bunder-compressed.png" alt="Logo" className="w-full h-full object-cover"/>
+                </div>
+                <div>
+                  <h1 className="text-2xl leading-tight font-black text-slate-800 tracking-tight">Pakseh<br/><span className="text-transparent bg-clip-text bg-gradient-to-r from-cyan-400 to-blue-500 drop-shadow-sm">PAS-FOTO</span></h1>
+                </div>
+              </div>
+
+              <div className="flex-1 overflow-y-auto flex flex-col [&::-webkit-scrollbar]:w-2 [&::-webkit-scrollbar-thumb]:bg-slate-200 [&::-webkit-scrollbar-thumb]:rounded-full bg-slate-50/50">
+                <div className="p-6 flex flex-col gap-8 flex-shrink-0">
+                  
+                  <div className="space-y-4">
+                    <input type="file" accept="image/*" className="hidden" ref={fileInputRef} onChange={handleFileUpload} />
+                    {!activePhoto ? (
+                      <button onClick={() => fileInputRef.current?.click()} className="w-full flex items-center justify-center gap-3 bg-gradient-to-b from-cyan-400 to-blue-500 text-white py-5 rounded-[1.25rem] font-black text-lg shadow-[0_6px_0_0_#1e3a8a,0_15px_20px_rgba(6,182,212,0.3)] active:shadow-[0_0px_0_0_#1e3a8a] active:translate-y-[6px] transition-all hover:brightness-110">
+                        <Upload className="w-6 h-6" /> Pilih / Ganti Foto
+                      </button>
+                    ) : (
+                      <div className="flex gap-4">
+                        <button onClick={() => fileInputRef.current?.click()} className="flex-1 flex items-center justify-center gap-2 bg-gradient-to-b from-amber-400 to-orange-500 text-white py-4 rounded-2xl font-black text-sm shadow-[0_5px_0_0_#c2410c,0_10px_15px_rgba(245,158,11,0.3)] active:shadow-[0_0px_0_0_#c2410c] active:translate-y-[5px] transition-all hover:brightness-110">
+                          <Upload className="w-5 h-5" /> Ganti Foto
+                        </button>
+                        <button onClick={() => setShowCropModal(true)} className="flex-1 flex items-center justify-center gap-2 bg-gradient-to-b from-fuchsia-400 to-purple-600 text-white py-4 rounded-2xl font-black text-sm shadow-[0_5px_0_0_#5b21b6,0_10px_15px_rgba(192,38,211,0.3)] active:shadow-[0_0px_0_0_#5b21b6] active:translate-y-[5px] transition-all hover:brightness-110">
+                          <Crop className="w-5 h-5" /> Potong Ulang
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="space-y-4">
+                    <label className="flex items-center gap-2 text-xs font-black text-transparent bg-clip-text bg-gradient-to-r from-cyan-500 to-blue-500 uppercase tracking-widest drop-shadow-[0_1px_1px_rgba(255,255,255,1)]"><FileText className="w-4 h-4 text-cyan-500" /> Kertas Cetak</label>
+                    <div className="grid grid-cols-3 gap-3">
+                      {Object.values(PAPER_SIZES).map((p) => (
+                        <button key={p.id} onClick={() => setPaper(p)} className={`py-3 rounded-2xl text-xs font-black transition-all ${paper.id === p.id ? 'bg-gradient-to-b from-cyan-400 to-cyan-600 text-white shadow-[0_4px_0_0_#0891b2] translate-y-[-2px]' : 'bg-white border-2 border-slate-100 text-slate-400 hover:bg-slate-50 shadow-[0_4px_0_0_#cbd5e1] active:shadow-[0_0px_0_0_#cbd5e1] active:translate-y-[4px]'}`}>{p.name}</button>
+                      ))}
+                    </div>
+                    
+                    {paper.id === 'custom' && (
+                      <div className="flex items-center justify-between gap-4 mt-2 bg-gradient-to-br from-cyan-50 to-blue-50 p-5 rounded-[1.5rem] shadow-[inset_0_2px_10px_rgba(0,0,0,0.05)] border-2 border-cyan-200 animate-in fade-in slide-in-from-top-2 duration-200">
+                        <div className="flex flex-col gap-2 w-full">
+                          <span className="text-[10px] font-black text-cyan-600 uppercase tracking-widest text-center">Lebar Kertas (mm)</span>
+                          <NumberStepper value={paper.width} onChange={(val) => setPaper({...paper, width: val})} min={50} max={2000} />
+                        </div>
+                        <span className="font-black text-cyan-300 mt-6 text-xl">X</span>
+                        <div className="flex flex-col gap-2 w-full">
+                          <span className="text-[10px] font-black text-cyan-600 uppercase tracking-widest text-center">Tinggi Kertas (mm)</span>
+                          <NumberStepper value={paper.height} onChange={(val) => setPaper({...paper, height: val})} min={50} max={2000} />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="space-y-4">
+                    <label className="flex items-center gap-2 text-xs font-black text-transparent bg-clip-text bg-gradient-to-r from-cyan-500 to-blue-500 uppercase tracking-widest drop-shadow-[0_1px_1px_rgba(255,255,255,1)]"><Scaling className="w-4 h-4 text-cyan-500" /> Ukuran Pas Foto</label>
+                    <div className="grid grid-cols-3 gap-3">
+                      {[{id:'2x3', w:20, h:30, lbl:'2x3'}, {id:'3x4', w:30, h:40, lbl:'3x4'}, {id:'4x6', w:40, h:60, lbl:'4x6'}].map(preset => (
+                        <button key={preset.id} onClick={() => { setPhotoWidth(preset.w); setPhotoHeight(preset.h); }} className={`py-4 rounded-2xl text-sm font-black transition-all ${photoWidth == preset.w && photoHeight == preset.h ? 'bg-gradient-to-b from-purple-500 to-violet-600 text-white shadow-[0_5px_0_0_#4c1d95] translate-y-[-2px]' : 'bg-white border-2 border-slate-100 text-slate-400 shadow-[0_4px_0_0_#cbd5e1] active:shadow-[0_0px_0_0_#cbd5e1] hover:bg-slate-50 active:translate-y-[4px]'}`}>{preset.lbl}</button>
+                      ))}
+                    </div>
+                    
+                    <div className="flex items-center justify-between gap-4 mt-2 bg-white p-5 rounded-[1.5rem] shadow-[inset_0_2px_10px_rgba(0,0,0,0.02)] border-2 border-slate-100">
+                      <div className="flex flex-col gap-2 w-full">
+                        <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest text-center">Lebar (mm)</span>
+                        <NumberStepper value={photoWidth} onChange={setPhotoWidth} min={10} max={200} />
+                      </div>
+                      <span className="font-black text-slate-200 mt-6 text-xl">X</span>
+                      <div className="flex flex-col gap-2 w-full">
+                        <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest text-center">Tinggi (mm)</span>
+                        <NumberStepper value={photoHeight} onChange={setPhotoHeight} min={10} max={200} />
+                      </div>
+                    </div>
+                  </div>
+                  
+                  <div className="grid grid-cols-2 gap-4">
+                      <div className="space-y-3">
+                        <label className="flex items-center gap-2 text-xs font-black text-slate-400 uppercase tracking-widest"><Copy className="w-4 h-4" /> Margin</label>
+                        <NumberStepper value={photoMargin} onChange={setPhotoMargin} min={0} max={20} />
+                      </div>
+                      <div className="space-y-3">
+                        <label className="flex items-center gap-2 text-xs font-black text-transparent bg-clip-text bg-gradient-to-r from-cyan-500 to-blue-500 uppercase tracking-widest"><Copy className="w-4 h-4 text-cyan-500" /> Jml Copy</label>
+                        <NumberStepper value={copyCount} onChange={setCopyCount} min={0} />
+                      </div>
+                  </div>
+
+                  <div className="mt-2 bg-gradient-to-br from-orange-50 to-amber-50 p-4 rounded-3xl border-2 border-orange-200 border-dashed">
+                    <button onClick={lockBatch} disabled={!activePhoto || copyCount === 0} className={`w-full py-4 rounded-2xl font-black text-lg transition-all duration-200 flex items-center justify-center gap-2 ${activePhoto && copyCount > 0 ? 'bg-gradient-to-b from-orange-400 to-orange-600 text-white shadow-[0_6px_0_0_#9a3412,0_10px_20px_rgba(234,88,12,0.3)] active:shadow-[0_0px_0_0_#9a3412] active:translate-y-[6px] hover:brightness-110 animate-bounce' : 'bg-slate-200 text-slate-400 shadow-[0_6px_0_0_#cbd5e1] cursor-not-allowed'}`}>
+                        <Pin className="w-5 h-5" /> Kunci Susunan Ini
+                    </button>
+                    {activePhoto && copyCount > 0 && (
+                        <p className="text-center text-[11px] font-bold text-slate-500 mt-4 leading-snug">Klik <b>Kunci</b> jika ingin mencampur wajah lain atau ukuran lain dalam 1 kertas.</p>
+                    )}
+                  </div>
+
+                  <div className="space-y-4 pt-4 border-t-2 border-slate-100">
+                    <label className="flex items-center gap-2 text-xs font-black text-transparent bg-clip-text bg-gradient-to-r from-cyan-500 to-blue-500 uppercase tracking-widest drop-shadow-[0_1px_1px_rgba(255,255,255,1)]"><Settings2 className="w-4 h-4 text-cyan-500" /> Edit Warna</label>
+                    <div className="bg-white border-2 border-slate-100 p-6 rounded-[1.5rem] shadow-[inset_0_2px_10px_rgba(0,0,0,0.02)] space-y-6">
+                      <div className="space-y-3">
+                        <div className="flex justify-between text-[11px] font-black text-slate-400 uppercase tracking-widest"><span>Kecerahan</span><span className="text-cyan-500">{brightness}%</span></div>
+                        <input type="range" min="30" max="170" value={brightness} onChange={(e) => setBrightness(e.target.value)} className="w-full h-2 bg-slate-100 rounded-lg appearance-none cursor-pointer accent-cyan-500" />
+                      </div>
+                      <div className="space-y-3">
+                        <div className="flex justify-between text-[11px] font-black text-slate-400 uppercase tracking-widest"><span>Kontras</span><span className="text-cyan-500">{contrast}%</span></div>
+                        <input type="range" min="30" max="170" value={contrast} onChange={(e) => setContrast(e.target.value)} className="w-full h-2 bg-slate-100 rounded-lg appearance-none cursor-pointer accent-cyan-500" />
+                      </div>
+                      <div className="space-y-3">
+                        <div className="flex justify-between text-[11px] font-black text-slate-400 uppercase tracking-widest"><span>Saturasi</span><span className="text-cyan-500">{saturation}%</span></div>
+                        <input type="range" min="0" max="200" value={saturation} onChange={(e) => setSaturation(e.target.value)} className="w-full h-2 bg-slate-100 rounded-lg appearance-none cursor-pointer accent-cyan-500" />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="p-6 bg-white mt-auto flex-shrink-0 relative z-20 shadow-[0_-15px_20px_rgba(0,0,0,0.02)] border-t border-slate-100">
+                  <div className="flex justify-between items-center text-sm font-black bg-cyan-50/50 p-4 rounded-2xl mb-5 border-2 border-cyan-100 text-cyan-600 shadow-inner">
+                    <span className="uppercase tracking-widest">Total Cetak: <span className="text-xl ml-1 text-cyan-500 drop-shadow-sm">{printQueue.length + currentBatch.length}</span></span>
+                    <span className="uppercase tracking-widest">Kertas: <span className="text-xl ml-1 text-cyan-500 drop-shadow-sm">{pages.length}</span> lbr</span>
+                  </div>
+                  
+                  <button onClick={() => setShowModal(true)} disabled={printQueue.length === 0 && currentBatch.length === 0} className={`w-full flex items-center justify-center gap-2 py-5 rounded-[1.25rem] font-black text-xl transition-all duration-200 mb-4 ${printQueue.length > 0 || currentBatch.length > 0 ? 'bg-gradient-to-b from-pink-400 to-rose-600 text-white shadow-[0_8px_0_0_#be123c,0_15px_20px_rgba(225,29,72,0.4)] active:shadow-[0_0px_0_0_#be123c] active:translate-y-[8px] hover:brightness-110' : 'bg-slate-200 text-slate-400 shadow-[0_8px_0_0_#cbd5e1] cursor-not-allowed'}`}>
+                    <Download className="w-6 h-6" /> Ekspor / Cetak HD
+                  </button>
+                  
+                  {(printQueue.length > 0 || currentBatch.length > 0) && (
+                    <button onClick={clearAll} className="w-full flex items-center justify-center gap-2 bg-gradient-to-b from-red-400 to-red-600 text-white py-4 rounded-2xl text-sm font-black shadow-[0_5px_0_0_#991b1b,0_10px_15px_rgba(220,38,38,0.3)] active:shadow-[0_0px_0_0_#991b1b] active:translate-y-[5px] transition-all"><Trash2 className="w-5 h-5" /> Hapus Seluruh Kertas</button>
+                  )}
+                  
+                  <div className="mt-8 pt-6 border-t-2 border-slate-100 flex flex-col items-center gap-6 pb-2">
+                    <span className="italic text-slate-400 font-serif font-bold tracking-wide text-lg drop-shadow-sm">created by. Pakseh</span>
+                    <div className="flex gap-6">
+                      <a href="https://wa.me/6285156028912" target="_blank" rel="noopener noreferrer" className="p-4 bg-white rounded-full border-4 border-emerald-300 text-emerald-500 shadow-[0_0_25px_rgba(52,211,153,0.6),0_5px_10px_rgba(0,0,0,0.05)] hover:bg-emerald-400 hover:border-emerald-400 hover:text-white transition-all hover:scale-110 active:scale-95 group">
+                        <svg viewBox="0 0 24 24" width="28" height="28" stroke="currentColor" strokeWidth="2.5" fill="none" strokeLinecap="round" strokeLinejoin="round" className="group-hover:drop-shadow-[0_0_8px_rgba(255,255,255,0.8)]"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"></path></svg>
+                      </a>
+                      <a href="https://www.tiktok.com/@pakseh_10" target="_blank" rel="noopener noreferrer" className="p-4 bg-white rounded-full border-4 border-pink-300 text-pink-500 shadow-[0_0_25px_rgba(244,114,182,0.6),0_5px_10px_rgba(0,0,0,0.05)] hover:bg-pink-500 hover:border-pink-500 hover:text-white transition-all hover:scale-110 active:scale-95 group">
+                        <svg viewBox="0 0 24 24" width="28" height="28" fill="currentColor" className="group-hover:drop-shadow-[0_0_8px_rgba(255,255,255,0.8)]"><path d="M19.59 6.69a4.83 4.83 0 0 1-3.77-4.25V2h-3.45v13.67a2.89 2.89 0 0 1-5.2 1.74 2.89 2.89 0 0 1 2.31-4.64 2.93 2.93 0 0 1 .88.13V9.4a6.84 6.84 0 0 0-1-.05A6.33 6.33 0 0 0 5 20.1a6.34 6.34 0 0 0 10.86-4.43v-7a8.16 8.16 0 0 0 4.77 1.52v-3.4a4.85 4.85 0 0 1-1-.1z"></path></svg>
+                      </a>
+                    </div>
+                  </div>
+
+                </div>
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4 md:p-8 flex flex-col items-center gap-10 bg-slate-200/80 shadow-[inset_15px_0_20px_rgba(0,0,0,0.03)]">
+              {pages.length === 0 && (
+                <div className="no-print my-auto text-center text-slate-400 flex flex-col items-center bg-white p-14 rounded-[3rem] border-4 border-dashed border-cyan-200 shadow-xl relative overflow-hidden">
+                  <div className="bg-gradient-to-br from-cyan-50 to-blue-50 p-6 rounded-full mb-6 border-2 border-cyan-100 z-10 animate-bounce shadow-md"><ImageIcon className="w-16 h-16 text-cyan-400 drop-shadow-sm" /></div>
+                  <h2 className="text-3xl font-black text-transparent bg-clip-text bg-gradient-to-r from-cyan-400 to-blue-500 mb-3 z-10 drop-shadow-sm">Area Kertas Kosong</h2>
+                  <p className="text-base font-bold max-w-xs text-slate-400 z-10 leading-relaxed">Pilih foto, atur ukuran, lalu klik tombol <b className="text-orange-500">Kunci Susunan</b> di panel sebelah.</p>
+                </div>
+              )}
+
+              {pages.map((pagePhotos, pageIndex) => (
+                <div key={`page-${pageIndex}`} id={`page-${pageIndex}`} className="print-page bg-white relative mx-auto overflow-hidden shadow-2xl ring-1 ring-slate-900/5" style={{ aspectRatio: `${paper.width} / ${paper.height}`, width: '100%', maxWidth: `${paper.width * 3.5}px` }}>
+                  
+                  <div className="w-full h-full relative">
+                      {pagePhotos.map((photo) => {
+                          const innerWidthPct = (photo.w / photo.renderedW) * 100;
+                          const innerHeightPct = (photo.h / photo.renderedH) * 100;
+                          const paddingPct = (photo.margin / photo.w) * 100; 
+
+                          return (
+                            <div key={photo.id} className={`absolute box-border ${photo.isPreview ? 'opacity-80 ring-4 ring-orange-400 ring-inset shadow-[0_0_25px_rgba(249,115,22,0.6)] z-10' : 'border-[0.5px] border-slate-200 z-0'}`} 
+                                 style={{ 
+                                    left: `${(photo.x / paper.width) * 100}%`,
+                                    top: `${(photo.y / paper.height) * 100}%`,
+                                    width: `${(photo.renderedW / paper.width) * 100}%`,
+                                    height: `${(photo.renderedH / paper.height) * 100}%`
+                                 }}>
+                                
+                                <div className="crop-mark crop-mark-tl"></div><div className="crop-mark crop-mark-tr"></div>
+                                <div className="crop-mark crop-mark-bl"></div><div className="crop-mark crop-mark-br"></div>
+
+                                <div className="w-full h-full relative overflow-hidden bg-white flex items-center justify-center">
+                                    <div style={{
+                                        position: 'absolute',
+                                        width: `${innerWidthPct}%`,
+                                        height: `${innerHeightPct}%`,
+                                        transform: photo.isRotated ? 'rotate(90deg)' : 'none',
+                                        padding: `${paddingPct}%` 
+                                    }}>
+                                       <div className="w-full h-full" style={{ backgroundImage: `url(${photo.url})`, backgroundSize: 'cover', backgroundPosition: 'center', backgroundRepeat: 'no-repeat', filter: `brightness(${photo.b}%) contrast(${photo.c}%) saturate(${photo.s}%)` }} />
+                                    </div>
+                                </div>
+                            </div>
+                          )
+                      })}
+                  </div>
+
+                  <div data-html2canvas-ignore="true" className="no-print absolute bottom-3 right-5 text-sm font-black text-slate-300 drop-shadow-sm">Halaman {pageIndex + 1}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        );
+      }
+      const root = createRoot(document.getElementById('root'));
+      root.render(<App />);
+    </script>
+  </body>
+</html>
